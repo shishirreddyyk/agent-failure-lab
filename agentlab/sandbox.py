@@ -59,8 +59,40 @@ class SandboxLimits:
             raise ValueError("memory limit must be positive")
 
 
+def _uid_process_baseline() -> int:
+    """Best-effort count of processes already owned by our real UID.
+
+    RLIMIT_NPROC caps processes per real user ID for the whole host, not per
+    sandbox. On a busy machine -- a CI runner runs dozens of processes as the
+    same user -- an absolute cap is either meaningless or, worse, already below
+    the live count, so the sandboxed child cannot fork at all and dies with
+    EAGAIN instead of hitting the behaviour under test. Measuring what already
+    exists lets max_processes mean "processes this sandbox may add" regardless
+    of how loaded the host is. Falls back to 0 (i.e. an absolute cap) when the
+    count is unavailable, e.g. off Linux where there is no /proc.
+    """
+    try:
+        uid = os.getuid()
+        count = 0
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                if os.stat(f"/proc/{entry}").st_uid == uid:
+                    count += 1
+            except OSError:
+                continue
+        return count
+    except OSError:
+        return 0
+
+
 def _apply_limits(limits: SandboxLimits):
     """Runs in the child between fork and exec."""
+
+    # Computed in the parent: the child's post-fork preexec must stay
+    # async-signal-safe, so it only calls setrlimit with a precomputed number.
+    nproc_cap = _uid_process_baseline() + limits.max_processes
 
     def preexec() -> None:
         # New process group. Killing the leader alone leaves grandchildren
@@ -71,7 +103,7 @@ def _apply_limits(limits: SandboxLimits):
 
         as_bytes = limits.memory_mb * 1024 * 1024
         resource.setrlimit(resource.RLIMIT_AS, (as_bytes, as_bytes))
-        resource.setrlimit(resource.RLIMIT_NPROC, (limits.max_processes, limits.max_processes))
+        resource.setrlimit(resource.RLIMIT_NPROC, (nproc_cap, nproc_cap))
         # No core dumps: a segfaulting sample should not fill the disk.
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
