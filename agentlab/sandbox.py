@@ -59,30 +59,35 @@ class SandboxLimits:
             raise ValueError("memory limit must be positive")
 
 
-def _uid_process_baseline() -> int:
-    """Best-effort count of processes already owned by our real UID.
+def _uid_task_baseline() -> int:
+    """Best-effort count of tasks already charged to our real UID.
 
     RLIMIT_NPROC caps processes per real user ID for the whole host, not per
-    sandbox. On a busy machine -- a CI runner runs dozens of processes as the
-    same user -- an absolute cap is either meaningless or, worse, already below
-    the live count, so the sandboxed child cannot fork at all and dies with
-    EAGAIN instead of hitting the behaviour under test. Measuring what already
-    exists lets max_processes mean "processes this sandbox may add" regardless
-    of how loaded the host is. Falls back to 0 (i.e. an absolute cap) when the
-    count is unavailable, e.g. off Linux where there is no /proc.
+    sandbox, and the kernel charges it per *task* -- a thread counts the same
+    as a process. On a busy machine (a CI runner runs plenty of, often
+    multi-threaded, processes as the same user) an absolute cap is either
+    meaningless or already below the live tally, so the sandboxed child cannot
+    fork at all and dies with EAGAIN instead of reaching the behaviour under
+    test. Measuring the live task count lets max_processes mean "tasks this
+    sandbox may add" regardless of host load. Counts threads via
+    /proc/<pid>/task, not just top-level processes, since undercounting here
+    reintroduces the very fork failure this exists to avoid. Falls back to 0
+    (an absolute cap) when the count is unavailable, e.g. off Linux.
     """
     try:
         uid = os.getuid()
-        count = 0
+        total = 0
         for entry in os.listdir("/proc"):
             if not entry.isdigit():
                 continue
             try:
-                if os.stat(f"/proc/{entry}").st_uid == uid:
-                    count += 1
+                if os.stat(f"/proc/{entry}").st_uid != uid:
+                    continue
+                total += len(os.listdir(f"/proc/{entry}/task"))
             except OSError:
+                # Process exited mid-scan, or its task dir is unreadable.
                 continue
-        return count
+        return total
     except OSError:
         return 0
 
@@ -92,7 +97,12 @@ def _apply_limits(limits: SandboxLimits):
 
     # Computed in the parent: the child's post-fork preexec must stay
     # async-signal-safe, so it only calls setrlimit with a precomputed number.
-    nproc_cap = _uid_process_baseline() + limits.max_processes
+    nproc_cap = _uid_task_baseline() + limits.max_processes
+    # Never raise the soft limit above the inherited hard limit -- setrlimit
+    # would fail; and if the host's own cap is the tighter one, respect it.
+    hard = resource.getrlimit(resource.RLIMIT_NPROC)[1]
+    if hard != resource.RLIM_INFINITY:
+        nproc_cap = min(nproc_cap, hard)
 
     def preexec() -> None:
         # New process group. Killing the leader alone leaves grandchildren
